@@ -1,0 +1,38 @@
+seed: 42
+
+data:
+  n_users: 50000
+  n_advertisers: 5000
+  n_interactions: 2000000
+  n_ad_categories: 50
+  temporal_split_ratio: 0.8
+  cold_start_advertiser_frac: 0.1
+  power_law_alpha: 1.5
+  bid_range: [0.1, 10.0]
+  budget_range: [50.0, 10000.0]
+
+features:
+  user_embedding_dim: 64
+  advertiser_embedding_dim: 64
+  context_features: ["hour_of_day", "day_of_week", "device_type", "ad_category"]
+  n_device_types: 4
+
+training:
+  batch_size: 4096
+  learning_rate: 0.001
+  weight_decay: 1.0e-5
+  epochs: 50
+  early_stopping_patience: 5
+  optimizer: "adam"
+
+evaluation:
+  k_values: [5, 10, 20]
+  primary_k: 10
+
+serving:
+  host: "0.0.0.0"
+  port: 8000
+  redis_host: "localhost"
+  redis_port: 6379
+  redis_ttl: 300
+  model_path: "checkpoints/best_model.pt"

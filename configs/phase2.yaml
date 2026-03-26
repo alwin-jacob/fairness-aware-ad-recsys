@@ -1,0 +1,49 @@
+model:
+  ctr_model:
+    type: "dcnv3"
+    cross_layers: 3
+    deep_layers: [256, 128, 64]
+    self_mask: true
+    tri_bce: true
+    dropout: 0.1
+
+  collaborative_model:
+    type: "lightgcn"
+    n_layers: 3
+    embedding_dim: 64
+
+  sequence_encoder:
+    type: "din_attention"
+    max_seq_len: 50
+    embedding_dim: 64
+    n_attention_heads: 2
+    dropout: 0.1
+
+  ranker:
+    type: "bid_aware"
+    position_bias_correction: true
+    thompson_sampling: true
+    thompson_prior_alpha: 1.0
+    thompson_prior_beta: 1.0
+
+fairness:
+  method: "differentiable"
+  loss_type: "kl_divergence"
+  lambda_fairness: 0.3
+  target_distribution: "uniform"
+
+optuna:
+  n_trials: 200
+  objectives: ["ndcg_at_10", "advertiser_gini", "revenue_per_impression"]
+  directions: ["maximize", "minimize", "maximize"]
+
+pipeline:
+  engine: "polars"
+
+calibration:
+  n_bins: 15
+  method: "isotonic"
+
+position_bias:
+  n_positions: 10
+  ipw_clip: 0.1

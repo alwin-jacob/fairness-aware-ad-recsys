@@ -1,0 +1,23 @@
+model:
+  type: "als"
+  n_factors: 128
+  regularization: 0.01
+  n_iterations: 20
+
+fairness:
+  method: "cvxpy"
+  target_gini: 0.3
+  lambda_fairness: 0.5
+
+optuna:
+  n_trials: 100
+  objectives: ["ndcg_at_10", "advertiser_gini"]
+  directions: ["maximize", "minimize"]
+
+pipeline:
+  engine: "polars+duckdb"
+
+ab_testing:
+  enabled: true
+  significance_level: 0.05
+  min_sample_size: 1000
