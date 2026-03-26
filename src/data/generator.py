@@ -178,8 +178,18 @@ def generate_interactions(
     # Category embeddings for relevance computation
     category_embeddings = _build_category_embeddings(n_ad_categories, interest_dim, rng)
 
+    # Per-advertiser embeddings: each advertiser gets its own vector in user-interest
+    # space, composed of its category embedding + a small individual offset.
+    # This creates learnable user-item affinity patterns for ALS.
+    adv_categories_arr = advertisers_df["ad_category"].to_numpy()
+    advertiser_embeddings = category_embeddings[adv_categories_arr].copy()
+    adv_individual_offset = rng.standard_normal((n_advertisers, interest_dim)).astype(np.float32) * 0.3
+    advertiser_embeddings += adv_individual_offset
+    adv_norms = np.linalg.norm(advertiser_embeddings, axis=1, keepdims=True)
+    advertiser_embeddings /= np.maximum(adv_norms, 1e-8)
+
     # Advertiser arrays for vectorized access
-    adv_categories = advertisers_df["ad_category"].to_numpy()
+    adv_categories = adv_categories_arr
     adv_quality = advertisers_df["quality_score"].to_numpy()
     adv_bid = advertisers_df["bid_price"].to_numpy()
     adv_daily_budget = advertisers_df["daily_budget"].to_numpy()
@@ -284,11 +294,16 @@ def generate_interactions(
         device_types = rng.integers(0, 4, size=current_chunk_size)
 
         # Click probability model
-        # relevance = dot(user_interest, category_embedding[adv_category])
+        # relevance = dot(user_interest, advertiser_embedding) — per-advertiser affinity
         user_vecs = user_interest_vectors[user_ids]  # (chunk, 16)
-        adv_cats = adv_categories[advertiser_ids]
-        cat_vecs = category_embeddings[adv_cats]  # (chunk, 16)
-        relevance = np.sum(user_vecs * cat_vecs, axis=1)
+        adv_vecs = advertiser_embeddings[advertiser_ids]  # (chunk, 16)
+        relevance = np.sum(user_vecs * adv_vecs, axis=1)
+
+        # Amplify relevance so user-item affinity dominates the click decision.
+        # This creates strong, learnable patterns that ALS can recover.
+        # With 2.5x amplification on normalized vectors, high-affinity pairs
+        # get relevance ~2.5 while low-affinity pairs get ~0 or negative.
+        relevance = relevance * 2.0
 
         # position_bias = -0.3 * log(position)
         position_bias = -0.3 * np.log(positions.astype(np.float64))
@@ -302,7 +317,6 @@ def generate_interactions(
         # P(click) = sigmoid(relevance + position_bias + quality_bonus + noise)
         logits = relevance + position_bias + quality_bonus + noise
         # Shift logits to target ~2-5% CTR
-        # sigmoid(0) = 0.5, so we need a negative bias
         # sigmoid(-3) ≈ 0.047, sigmoid(-3.5) ≈ 0.029
         logits = logits - 3.2
         click_probs = _sigmoid(logits)

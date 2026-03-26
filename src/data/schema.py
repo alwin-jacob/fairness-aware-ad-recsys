@@ -32,7 +32,7 @@ class InteractionRecord(BaseModel):
 
 
 class DataConfig(BaseModel):
-    n_users: int = 50000
+    n_users: int = 10000
     n_advertisers: int = 5000
     n_interactions: int = 2000000
     n_ad_categories: int = 50

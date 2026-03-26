@@ -1,7 +1,7 @@
 seed: 42
 
 data:
-  n_users: 50000
+  n_users: 10000
   n_advertisers: 5000
   n_interactions: 2000000
   n_ad_categories: 50

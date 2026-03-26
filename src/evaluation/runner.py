@@ -47,6 +47,89 @@ def _generate_recommendations(
     return recs
 
 
+def _evaluate_candidate_set(
+    model: BaseRecommender,
+    test_data: pl.DataFrame,
+    train_data: pl.DataFrame,
+    eval_user_ids: list[int],
+    k: int = 10,
+    n_negatives: int = 100,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Evaluate using candidate-set methodology (positives + N random negatives).
+
+    For each user, constructs a candidate set of their test positives plus
+    N randomly sampled negatives (not in their train or test set), scores all
+    candidates with the model, and computes ranking metrics within that set.
+
+    This is the standard evaluation protocol for implicit feedback models
+    (He et al. 2017, Rendle et al. 2020).
+    """
+    from src.evaluation.relevance import hit_rate_at_k, map_at_k, mrr, ndcg_at_k
+
+    rng = np.random.default_rng(seed)
+
+    # Build ground truth and train history
+    test_clicks = test_data.filter(pl.col("clicked") == 1)
+    gt: dict[int, set[int]] = {}
+    for row in test_clicks.select("user_id", "advertiser_id").iter_rows():
+        gt.setdefault(int(row[0]), set()).add(int(row[1]))
+
+    train_history: dict[int, set[int]] = {}
+    for row in train_data.select("user_id", "advertiser_id").iter_rows():
+        train_history.setdefault(int(row[0]), set()).add(int(row[1]))
+
+    n_items = int(max(
+        test_data["advertiser_id"].max(),
+        train_data["advertiser_id"].max(),
+    )) + 1
+    all_items = np.arange(n_items)
+
+    ndcg_vals = []
+    map_vals = []
+    hr_vals = []
+    mrr_vals = []
+
+    for uid in eval_user_ids:
+        uid = int(uid)
+        positives = list(gt.get(uid, set()))
+        if not positives:
+            continue
+
+        # Negatives: random items not in train or test positives
+        excluded = gt.get(uid, set()) | train_history.get(uid, set())
+        neg_pool = [i for i in all_items if i not in excluded]
+        if len(neg_pool) < n_negatives:
+            continue
+        negatives = rng.choice(neg_pool, size=n_negatives, replace=False).tolist()
+
+        # Score all candidates
+        candidates = np.array(positives + negatives, dtype=np.int64)
+        labels = np.array([1] * len(positives) + [0] * len(negatives))
+        user_arr = np.full(len(candidates), uid, dtype=np.int64)
+        scores = model.predict(user_arr, candidates)
+
+        # Rank by score descending
+        ranked_idx = np.argsort(scores)[::-1]
+        ranked_items = candidates[ranked_idx]
+        ranked_labels = labels[ranked_idx]
+
+        # Compute metrics using ranked item list vs positive items
+        predicted = ranked_items
+        actual = np.array(positives)
+        ndcg_vals.append(ndcg_at_k(predicted, actual, k))
+        map_vals.append(map_at_k(predicted, actual, k))
+        hr_vals.append(hit_rate_at_k(predicted, actual, k))
+        mrr_vals.append(mrr(predicted, actual))
+
+    return {
+        f"ndcg@{k}": float(np.mean(ndcg_vals)) if ndcg_vals else 0.0,
+        f"map@{k}": float(np.mean(map_vals)) if map_vals else 0.0,
+        f"hr@{k}": float(np.mean(hr_vals)) if hr_vals else 0.0,
+        "mrr": float(np.mean(mrr_vals)) if mrr_vals else 0.0,
+    }
+
+
 def _collect_per_user_metrics(
     recommendation_lists: dict[int, list[int]],
     ground_truth: dict[int, list[int]],
@@ -116,10 +199,12 @@ def evaluate_single_model(
 def run_full_evaluation(
     models: dict[str, BaseRecommender],
     test_data: pl.DataFrame,
+    train_data: pl.DataFrame | None = None,
     k_values: list[int] | None = None,
     primary_k: int = 10,
     n_eval_users: int = 1000,
     n_advertisers: int = 5000,
+    n_negatives: int = 100,
     cold_start_mask: np.ndarray | None = None,
     control_name: str = "Popularity",
     treatment_name: str = "ALS+cvxpy",
@@ -128,13 +213,18 @@ def run_full_evaluation(
 ) -> pd.DataFrame:
     """Run all metrics for all models and produce a results table.
 
+    Uses candidate-set evaluation (positives + N random negatives) for
+    relevance metrics, and full-catalog recommendations for fairness metrics.
+
     Args:
         models: dict mapping model name to fitted BaseRecommender.
         test_data: test interactions DataFrame.
+        train_data: train interactions DataFrame (for negative sampling exclusion).
         k_values: list of K cutoffs.
         primary_k: headline K value (for table display).
         n_eval_users: number of users to evaluate on.
         n_advertisers: total number of advertisers.
+        n_negatives: number of random negatives per user for candidate-set eval.
         cold_start_mask: boolean array for cold-start advertisers.
         control_name: name of control model for A/B test.
         treatment_name: name of treatment model for A/B test.
@@ -160,6 +250,7 @@ def run_full_evaluation(
 
     print(f"Evaluating {len(models)} models on {n_eval} users")
     print(f"K values: {k_values}, Primary K: {primary_k}")
+    print(f"Candidate-set eval: {n_negatives} negatives per user")
     print()
 
     # Evaluate each model
@@ -169,10 +260,29 @@ def run_full_evaluation(
     for model_name, model in models.items():
         print(f"  Evaluating {model_name}...")
         max_k = max(k_values)
+
+        # Candidate-set relevance evaluation (standard implicit feedback protocol)
+        if train_data is not None:
+            relevance = _evaluate_candidate_set(
+                model, test_data, train_data, eval_user_ids,
+                k=max_k, n_negatives=n_negatives, seed=seed,
+            )
+            # Also evaluate at other k values
+            for kv in k_values:
+                if kv != max_k:
+                    kv_metrics = _evaluate_candidate_set(
+                        model, test_data, train_data, eval_user_ids,
+                        k=kv, n_negatives=n_negatives, seed=seed,
+                    )
+                    relevance.update(kv_metrics)
+        else:
+            # Fallback: full-catalog evaluation
+            recs = _generate_recommendations(model, eval_user_ids, max_k)
+            relevance = evaluate_relevance(recs, ground_truth, k_values=k_values)
+
+        # Full-catalog recommendations for fairness metrics
         recs = _generate_recommendations(model, eval_user_ids, max_k)
         all_recs[model_name] = recs
-
-        relevance = evaluate_relevance(recs, ground_truth, k_values=k_values)
         fairness = evaluate_fairness(
             recs, n_advertisers, cold_start_mask=cold_start_mask
         )

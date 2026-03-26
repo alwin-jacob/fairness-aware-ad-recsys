@@ -125,6 +125,7 @@ def main():
     results_df = run_full_evaluation(
         models=models,
         test_data=test_data,
+        train_data=train_data,
         k_values=config.evaluation.k_values,
         primary_k=config.evaluation.primary_k,
         n_eval_users=args.n_eval_users,
